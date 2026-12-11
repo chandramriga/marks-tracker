@@ -291,13 +291,17 @@ LONG LIVE VCHAND
         <button id="rebuildBtn" type="button" class="mt-2 text-xs text-slate-500 hover:text-slate-300 underline">Rebuild from scratch (reads every entry)</button>
         <div class="mt-4 border-t border-ink-700 pt-4 space-y-3">
           <h3 class="text-sm font-bold text-white">Admin exports · roll number visibility</h3>
-          <p class="text-xs text-slate-400">Full numbers remain private. Import an authorised local CSV (uid,roll) or JSON array of {uid,roll} records from your roll-lock data. Nothing is uploaded or saved in browser storage.</p>
+          <p class="text-xs text-slate-400">Load existing full roll numbers directly from Firestore. Admin only; approximately one document read per roll lock each time you load. The mapping stays in memory and is never published or saved in browser storage.</p>
           <div class="flex flex-wrap items-center gap-2">
-            <label for="rollMapFile" class="text-xs text-slate-300">Local roll mapping</label>
-            <input id="rollMapFile" type="file" accept=".csv,.json,text/csv,application/json" class="field !py-2 sm:w-auto max-w-full" />
+            <button id="loadFullRolls" type="button" class="btn-primary">Load full roll numbers</button>
             <button id="clearRollMap" type="button" class="btn-ghost !py-2">Clear private data</button>
           </div>
-          <p id="rollMapStatus" class="text-xs text-slate-400" role="status">No local mapping loaded.</p>
+          <p id="rollMapStatus" class="text-xs text-slate-400" role="status" aria-live="polite">Full roll numbers have not been loaded.</p>
+          <details class="text-xs text-slate-400">
+            <summary class="cursor-pointer">Optional: import an existing private mapping instead (no Firestore reads)</summary>
+            <label for="rollMapFile" class="block mt-2">CSV (uid,roll) or JSON array of {uid,roll} records</label>
+            <input id="rollMapFile" type="file" accept=".csv,.json,text/csv,application/json" class="field !py-2 mt-1 sm:w-auto max-w-full" />
+          </details>
           <div class="flex flex-wrap items-end gap-3">
             <div>
               <label for="rollExportMode" class="label">Roll numbers in export</label>
@@ -633,7 +637,7 @@ LONG LIVE VCHAND
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
     import {
   getFirestore, doc, getDoc, setDoc, writeBatch, collection, query, where,
-  orderBy, limit, startAfter, getDocs, serverTimestamp, Timestamp
+  orderBy, limit, startAfter, getDocs, getDocsFromServer, serverTimestamp, Timestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
     /* ------------------------------------------------------------------
@@ -696,6 +700,9 @@ LONG LIVE VCHAND
     let visibleRows = PAGE_SIZE;
     // Private export state: never written to Firestore, snapshots or localStorage.
     let rollMap = new Map();
+    let rollPrefixMap = new Map();
+    let rollLoadBusy = false;
+    let rollLoadMessage = '';
     let exportCache = null;
     let exportBusy = false;
     let privateEpoch = 0;
@@ -1188,6 +1195,71 @@ LONG LIVE VCHAND
       }
       return map;
     }
+    // Only one UID per public snapshot prefix is eligible. Ambiguous or invalid
+    // lock records cannot be used to reveal a number. PDF/CSV use exact UIDs.
+    function installRollMap(map, blockedPrefixes = new Set()) {
+      rollMap = map;
+      rollPrefixMap = new Map();
+      for (const [uid, roll] of map) {
+        const prefix = uid.slice(0, 10);
+        rollPrefixMap.set(prefix, blockedPrefixes.has(prefix) || rollPrefixMap.has(prefix) ? null : roll);
+      }
+    }
+    function mapFromRollLocks(docs) {
+      const groups = new Map(), prefixOwners = new Map();
+      let invalid = 0;
+      for (const d of docs) {
+        const uid = d.data()?.uid, roll = d.id;
+        if (typeof uid !== 'string' || !uid.trim() || uid.length > 128) { invalid++; continue; }
+        const prefix = uid.slice(0, 10);
+        const owners = prefixOwners.get(prefix) || new Set();
+        owners.add(uid); prefixOwners.set(prefix, owners);
+        const group = groups.get(uid) || [];
+        group.push(roll); groups.set(uid, group);
+        if (!fullRollPattern.test(roll)) invalid++;
+      }
+      const map = new Map(), blocked = new Set();
+      let conflicts = 0;
+      for (const [uid, rolls] of groups) {
+        if (rolls.length !== 1) { conflicts++; blocked.add(uid.slice(0, 10)); continue; }
+        if (fullRollPattern.test(rolls[0])) map.set(uid, rolls[0]);
+        else blocked.add(uid.slice(0, 10));
+      }
+      for (const [prefix, owners] of prefixOwners) if (owners.size !== 1) blocked.add(prefix);
+      return { map, blocked, invalid, conflicts };
+    }
+    async function loadFullRollNumbers() {
+      if (!isAdmin() || rollLoadBusy || exportBusy) return;
+      if (!confirm('Load all roll-number locks from Firestore? This uses approximately one read per roll record. Full numbers will stay in this admin tab only.')) return;
+      const uid = currentUser.uid, epoch = privateEpoch;
+      const active = () => isAdmin() && currentUser.uid === uid && privateEpoch === epoch;
+      rollLoadBusy = true;
+      rollLoadMessage = 'Loading full roll numbers from Firestore…';
+      updateExportControls();
+      try {
+        const qs = await getDocsFromServer(collection(db, 'rolls'));
+        if (!active()) return;
+        const { map, blocked, invalid, conflicts } = mapFromRollLocks(qs.docs);
+        installRollMap(map, blocked);
+        $('showFullRoll').checked = true;
+        $('rollExportMode').value = 'full';
+        rollLoadMessage = `${map.size} full roll numbers loaded from ${qs.size} roll records. ${invalid} invalid records; ${conflicts} conflicting UIDs skipped. Unmatched or ambiguous rows stay masked.`;
+        renderBoard();
+        toast(map.size ? 'Full roll numbers loaded. You can now export the unmasked PDF.' : 'No valid full roll numbers found.', map.size ? 'success' : 'error');
+      } catch (e) {
+        if (!active()) return;
+        console.error(e);
+        rollLoadMessage = e.code === 'permission-denied'
+          ? 'Permission denied. Add allow list: if isAdmin(); inside the existing /rolls/{roll} Firestore rule, then publish the rules.'
+          : e.code === 'resource-exhausted' ? 'Firestore quota exhausted. Try again after the quota resets.'
+          : 'Could not load full roll numbers. Check your connection and Firestore rules.';
+        toast(rollLoadMessage, 'error');
+      } finally {
+        rollLoadBusy = false;
+        updateExportControls();
+      }
+    }
+    $('loadFullRolls').addEventListener('click', loadFullRollNumbers);
     function resolveFullRoll(row) {
       const stored = String(row.rollMasked ?? '');
       const candidate = rollMap.get(row.exportUid);
@@ -1202,13 +1274,18 @@ LONG LIVE VCHAND
       return mode === 'only' ? rows.filter((r) => resolveFullRoll(r)) : rows;
     }
     function updateExportControls() {
-      $('csvBtn').disabled = !isAdmin() || exportBusy || !exportCache;
-      $('pdfBtn').disabled = exportBusy;
-      $('rollMapStatus').textContent = `${rollMap.size ? rollMap.size + ' local UID-to-roll mappings loaded.' : 'No local mapping loaded.'} ${exportCache ? exportCache.rows.length + ' ranking rows cached for this session.' : 'Export PDF once to load ranking rows.'}`;
+      const busy = exportBusy || rollLoadBusy;
+      $('csvBtn').disabled = !isAdmin() || busy || !exportCache;
+      $('pdfBtn').disabled = !isAdmin() || busy;
+      $('loadFullRolls').disabled = !isAdmin() || busy;
+      $('loadFullRolls').textContent = rollLoadBusy ? 'Loading full roll numbers…' : rollMap.size ? 'Reload full roll numbers' : 'Load full roll numbers';
+      $('rollMapFile').disabled = busy;
+      $('clearRollMap').disabled = busy;
+      $('rollMapStatus').textContent = `${rollLoadMessage || 'Full roll numbers have not been loaded.'} ${exportCache ? exportCache.rows.length + ' ranking rows cached for this session.' : 'Export PDF once to load ranking rows.'}`;
     }
     function clearPrivateExport() {
       privateEpoch++;
-      rollMap = new Map(); exportCache = null;
+      installRollMap(new Map()); exportCache = null; rollLoadMessage = '';
       $('rollMapFile').value = '';
       $('rollExportMode').value = 'masked';
       $('showFullRoll').checked = false;
@@ -1224,7 +1301,10 @@ LONG LIVE VCHAND
       try {
         const parsed = parseRollMap(await file.text());
         if (!isAdmin() || uid !== currentUser.uid || epoch !== privateEpoch) return;
-        rollMap = parsed;
+        installRollMap(parsed);
+        rollLoadMessage = `${parsed.size} private mappings imported locally.`;
+        $('showFullRoll').checked = true;
+        $('rollExportMode').value = 'full';
         updateExportControls(); renderBoard();
         toast('Private roll mapping loaded locally.');
       } catch (e) {
@@ -1236,7 +1316,9 @@ LONG LIVE VCHAND
       clearPrivateExport(); renderBoard();
     });
     $('showFullRoll').addEventListener('change', () => {
-      if (isAdmin()) renderBoard();
+      if (!isAdmin()) return;
+      if ($('showFullRoll').checked && !rollMap.size) toast('Click Load full roll numbers in the admin panel first.', 'error');
+      renderBoard();
     });
     // Public snapshot rows retain only a UID prefix. Match against the existing PDF
     // fetch's full submission IDs and all snapshot fields; reject ambiguous matches.
@@ -1253,8 +1335,14 @@ LONG LIVE VCHAND
       const stored = maskForExport(row[1]);
       if (!isAdmin() || !$('showFullRoll').checked) return stored;
       if (fullRollPattern.test(String(row[1] ?? ''))) return String(row[1]);
-      const match = exportCache?.index.get(snapshotRowKey(row));
-      return match ? resolveFullRoll(match) || stored : stored;
+      if (exportCache) {
+        const match = exportCache.index.get(snapshotRowKey(row));
+        return match ? resolveFullRoll(match) || stored : stored;
+      }
+      // The published snapshot contains only a UID prefix. Until the existing
+      // export fetch supplies exact UIDs, require a unique prefix and matching mask.
+      const candidate = rollPrefixMap.get(row[5]);
+      return candidate && maskRoll(candidate) === String(row[1] ?? '') ? candidate : stored;
     }
     function sortedExportRows(rows) {
       return CATEGORIES.flatMap((cat) => rows.filter((r) => r.category === cat).sort((a,b) =>
@@ -1267,10 +1355,12 @@ LONG LIVE VCHAND
       return '"' + str.replace(/"/g, '""') + '"';
     }
     function exportCsv() {
-      if (!isAdmin() || !exportCache || exportBusy) return;
+      if (!isAdmin() || !exportCache || exportBusy || rollLoadBusy) return;
       const mode = $('rollExportMode').value;
+      if (mode !== 'masked' && !rollMap.size) return toast('Click Load full roll numbers first.', 'error');
       const rows = sortedExportRows(rowsForExport(exportCache.rows, mode));
-      if (!rows.length) return toast('No entries match this export mode. Import an authorised roll mapping first.', 'error');
+      if (!rows.length) return toast('No entries match this export mode. Load full roll numbers first.', 'error');
+      if (mode !== 'masked' && !rows.some((r) => resolveFullRoll(r))) return toast('No full roll numbers matched the submission UIDs and masks.', 'error');
       const header = ['Category rank (raw)', 'Overall rank (raw)', 'Overall rank (normalized)', 'Candidate', 'Roll number', 'Category', 'Shift', 'Raw score', 'Normalized score', 'Normalization estimated'];
       const data = [header, ...rows.map((r) => [r.rankCat,r.rankRaw,r.rankNorm,r.name,exportRoll(r,mode),r.category,shiftLabel(r.shift),r.raw,r.norm,r.estimated ? 'Yes' : 'No'])];
       const blob = new Blob(['\uFEFF' + data.map((r) => r.map(csvCell).join(',')).join('\r\n')], {type:'text/csv;charset=utf-8'});
@@ -1283,8 +1373,9 @@ LONG LIVE VCHAND
     $('csvBtn').addEventListener('click', exportCsv);
 
  async function exportPdf() {
-  if (!isAdmin() || exportBusy) return;
+  if (!isAdmin() || exportBusy || rollLoadBusy) return;
   const mode = $('rollExportMode').value;
+  if (mode !== 'masked' && !rollMap.size) return toast('Click Load full roll numbers first.', 'error');
   const epoch = privateEpoch, uid = currentUser.uid;
   const w = window.open('', '_blank');
   if (!w) return toast('Allow pop-ups for this site, then try again.', 'error');
@@ -1365,7 +1456,8 @@ LONG LIVE VCHAND
     renderBoard();
     const outputRows = rowsForExport(rows, mode);
     const fullCount = mode === 'masked' ? 0 : outputRows.filter((r) => resolveFullRoll(r)).length;
-    if (!outputRows.length) throw new Error('No entries match this export mode. Import an authorised roll mapping first.');
+    if (mode !== 'masked' && !fullCount) throw new Error('No full roll numbers matched the submission UIDs and masks. Check the loaded roll locks.');
+    if (!outputRows.length) throw new Error('No entries match this export mode. Load full roll numbers first.');
     // 7. Build table: General (UR) first, then EWS, OBC, SC, ST
     const CAT_LABEL = { General: 'General (UR)', EWS: 'EWS', OBC: 'OBC', SC: 'SC', ST: 'ST' };
     let body = '';
