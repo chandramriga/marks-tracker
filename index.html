@@ -289,7 +289,29 @@ LONG LIVE VCHAND
         </div>
         <p id="adminLog" class="mt-3 text-sm text-slate-300" role="status"></p>
         <button id="rebuildBtn" type="button" class="mt-2 text-xs text-slate-500 hover:text-slate-300 underline">Rebuild from scratch (reads every entry)</button>
-        <button id="pdfBtn" type="button" class="btn-ghost mt-3">Export rankings (PDF)</button>
+        <div class="mt-4 border-t border-ink-700 pt-4 space-y-3">
+          <h3 class="text-sm font-bold text-white">Admin exports · roll number visibility</h3>
+          <p class="text-xs text-slate-400">Full numbers remain private. Import an authorised local CSV (uid,roll) or JSON array of {uid,roll} records from your roll-lock data. Nothing is uploaded or saved in browser storage.</p>
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="rollMapFile" class="text-xs text-slate-300">Local roll mapping</label>
+            <input id="rollMapFile" type="file" accept=".csv,.json,text/csv,application/json" class="field !py-2 sm:w-auto max-w-full" />
+            <button id="clearRollMap" type="button" class="btn-ghost !py-2">Clear private data</button>
+          </div>
+          <p id="rollMapStatus" class="text-xs text-slate-400" role="status">No local mapping loaded.</p>
+          <div class="flex flex-wrap items-end gap-3">
+            <div>
+              <label for="rollExportMode" class="label">Roll numbers in export</label>
+              <select id="rollExportMode" class="field !py-2">
+                <option value="masked">Masked roll numbers (default)</option>
+                <option value="full">Unmasked where available</option>
+                <option value="only">Only entries with unmasked roll numbers</option>
+              </select>
+            </div>
+            <button id="pdfBtn" type="button" class="btn-ghost">Export rankings (PDF)</button>
+            <button id="csvBtn" type="button" class="btn-ghost" disabled>Export rankings (CSV)</button>
+          </div>
+          <p class="text-xs text-slate-500">PDF uses the existing all-submissions read on first export; subsequent exports and CSV reuse those rows in memory. To fetch fresh rows, clear private data and export again, or publish rankings. Ranks always use all valid fetched submissions, even in full-only mode.</p>
+        </div>
       </div>
 
 <!-- ====================== VACANCIES (compact) ====================== -->
@@ -469,6 +491,9 @@ LONG LIVE VCHAND
             <p id="boardSummary" class="text-sm text-slate-400"></p>
           </div>
           <div class="flex flex-wrap gap-3 w-full sm:w-auto">
+            <label id="showFullRollWrap" class="hidden items-center gap-2 text-xs text-slate-300">
+              <input id="showFullRoll" type="checkbox" class="h-4 w-4 accent-blue-500" /> Show unmasked roll numbers (admin)
+            </label>
             <div class="flex-1 sm:flex-none">
               <label for="filterCategory" class="sr-only">Filter by category</label>
               <select id="filterCategory" class="field !py-2 sm:w-44"></select>
@@ -669,6 +694,11 @@ LONG LIVE VCHAND
     let mine = null;              // this user's own submission, or null
     let lastServerFetch = 0;
     let visibleRows = PAGE_SIZE;
+    // Private export state: never written to Firestore, snapshots or localStorage.
+    let rollMap = new Map();
+    let exportCache = null;
+    let exportBusy = false;
+    let privateEpoch = 0;
 
     if (CONFIGURED) {
       const app = initializeApp(firebaseConfig);
@@ -810,6 +840,7 @@ LONG LIVE VCHAND
 
     if (CONFIGURED) {
       onAuthStateChanged(auth, async (user) => {
+        if (currentUser?.uid !== user?.uid) clearPrivateExport();
         currentUser = user;
         if (user) {
           renderNavUser(user);
@@ -1102,6 +1133,8 @@ LONG LIVE VCHAND
       log.textContent = 'Publishing…';
       try {
         const { st, added, reads } = await publishSnapshot(rebuild);
+        exportCache = null; // existing publication invalidates the local export cache
+        privateEpoch++;
         snap = st;
         lastServerFetch = Date.now();
         lsSet(LS_SNAP, { fetchedAt: lastServerFetch, state: snap });
@@ -1124,18 +1157,147 @@ LONG LIVE VCHAND
     $('rebuildBtn').addEventListener('click', () => runPublish(true));
 
 
+    const fullRollPattern = /^[0-9]{12}$/;
+    const maskForExport = (value) => fullRollPattern.test(String(value ?? '')) ? maskRoll(String(value)) : String(value ?? '');
+    function parseRollMap(text) {
+      text = text.replace(/^\uFEFF/, '').trim();
+      let records;
+      if (text.startsWith('[')) {
+        records = JSON.parse(text);
+      } else {
+        const lines = text.split(/\r?\n/).filter((line) => line.trim());
+        const header = (lines.shift() || '').trim().toLowerCase().replace(/"/g, '');
+        if (!/^(uid,roll|roll,uid)$/.test(header)) throw new Error('CSV must have uid,roll or roll,uid headers.');
+        records = lines.map((line) => {
+          const cells = line.split(',').map((cell) => cell.trim().replace(/^"(.*)"$/, '$1'));
+          if (cells.length !== 2) throw new Error('Each CSV row must contain exactly two fields.');
+          return header === 'uid,roll' ? { uid: cells[0], roll: cells[1] } : { uid: cells[1], roll: cells[0] };
+        });
+      }
+      if (!Array.isArray(records) || !records.length) throw new Error('No mapping records found.');
+      const map = new Map(), reverse = new Map();
+      for (const r of records) {
+        const uid = r?.uid, roll = r?.roll;
+        if (typeof uid !== 'string' || !uid.trim() || uid.length > 128 || typeof roll !== 'string' || !fullRollPattern.test(roll)) {
+          throw new Error('Use a full Firebase UID and a quoted 12-digit roll string in every record.');
+        }
+        if ((map.has(uid) && map.get(uid) !== roll) || (reverse.has(roll) && reverse.get(roll) !== uid)) {
+          throw new Error('Conflicting UID or roll number in the mapping. Correct the source file.');
+        }
+        map.set(uid, roll); reverse.set(roll, uid);
+      }
+      return map;
+    }
+    function resolveFullRoll(row) {
+      const stored = String(row.rollMasked ?? '');
+      const candidate = rollMap.get(row.exportUid);
+      if (fullRollPattern.test(stored)) return !candidate || candidate === stored ? stored : '';
+      // Exact full UID plus the stored mask must agree; never guess hidden digits.
+      return candidate && maskRoll(candidate) === stored ? candidate : '';
+    }
+    function exportRoll(row, mode) {
+      return mode === 'masked' ? maskForExport(row.rollMasked) : resolveFullRoll(row) || maskForExport(row.rollMasked);
+    }
+    function rowsForExport(rows, mode) {
+      return mode === 'only' ? rows.filter((r) => resolveFullRoll(r)) : rows;
+    }
+    function updateExportControls() {
+      $('csvBtn').disabled = !isAdmin() || exportBusy || !exportCache;
+      $('pdfBtn').disabled = exportBusy;
+      $('rollMapStatus').textContent = `${rollMap.size ? rollMap.size + ' local UID-to-roll mappings loaded.' : 'No local mapping loaded.'} ${exportCache ? exportCache.rows.length + ' ranking rows cached for this session.' : 'Export PDF once to load ranking rows.'}`;
+    }
+    function clearPrivateExport() {
+      privateEpoch++;
+      rollMap = new Map(); exportCache = null;
+      $('rollMapFile').value = '';
+      $('rollExportMode').value = 'masked';
+      $('showFullRoll').checked = false;
+      $('boardBody').innerHTML = '';
+      $('adminLog').textContent = '';
+      updateExportControls();
+    }
+    $('rollMapFile').addEventListener('change', async () => {
+      if (!isAdmin()) return;
+      const file = $('rollMapFile').files[0];
+      if (!file) return;
+      const epoch = privateEpoch, uid = currentUser.uid;
+      try {
+        const parsed = parseRollMap(await file.text());
+        if (!isAdmin() || uid !== currentUser.uid || epoch !== privateEpoch) return;
+        rollMap = parsed;
+        updateExportControls(); renderBoard();
+        toast('Private roll mapping loaded locally.');
+      } catch (e) {
+        if (isAdmin() && uid === currentUser.uid && epoch === privateEpoch) toast('Import failed: ' + e.message, 'error');
+      } finally { $('rollMapFile').value = ''; }
+    });
+    $('clearRollMap').addEventListener('click', () => {
+      if (!isAdmin()) return;
+      clearPrivateExport(); renderBoard();
+    });
+    $('showFullRoll').addEventListener('change', () => {
+      if (isAdmin()) renderBoard();
+    });
+    // Public snapshot rows retain only a UID prefix. Match against the existing PDF
+    // fetch's full submission IDs and all snapshot fields; reject ambiguous matches.
+    const snapshotRowKey = (r) => JSON.stringify(r);
+    function buildExportIndex(rows) {
+      const index = new Map();
+      for (const r of rows) {
+        const key = snapshotRowKey([r.name.slice(0, 40), r.rollMasked || '', r.category, r.shift, r.marks, r.exportUid.slice(0, 10)]);
+        index.set(key, index.has(key) ? null : r);
+      }
+      return index;
+    }
+    function boardRoll(row) {
+      const stored = maskForExport(row[1]);
+      if (!isAdmin() || !$('showFullRoll').checked) return stored;
+      if (fullRollPattern.test(String(row[1] ?? ''))) return String(row[1]);
+      const match = exportCache?.index.get(snapshotRowKey(row));
+      return match ? resolveFullRoll(match) || stored : stored;
+    }
+    function sortedExportRows(rows) {
+      return CATEGORIES.flatMap((cat) => rows.filter((r) => r.category === cat).sort((a,b) =>
+        a.rankCat - b.rankCat || b.norm - a.norm || String(a.name).localeCompare(String(b.name))));
+    }
+    // Quote all CSV cells; prevent formula injection in user-supplied text.
+    function csvCell(value) {
+      let str = String(value ?? '');
+      if (typeof value === 'string' && /^[\s\u0000-\u001f]*[=+@-]/.test(str)) str = "'" + str;
+      return '"' + str.replace(/"/g, '""') + '"';
+    }
+    function exportCsv() {
+      if (!isAdmin() || !exportCache || exportBusy) return;
+      const mode = $('rollExportMode').value;
+      const rows = sortedExportRows(rowsForExport(exportCache.rows, mode));
+      if (!rows.length) return toast('No entries match this export mode. Import an authorised roll mapping first.', 'error');
+      const header = ['Category rank (raw)', 'Overall rank (raw)', 'Overall rank (normalized)', 'Candidate', 'Roll number', 'Category', 'Shift', 'Raw score', 'Normalized score', 'Normalization estimated'];
+      const data = [header, ...rows.map((r) => [r.rankCat,r.rankRaw,r.rankNorm,r.name,exportRoll(r,mode),r.category,shiftLabel(r.shift),r.raw,r.norm,r.estimated ? 'Yes' : 'No'])];
+      const blob = new Blob(['\uFEFF' + data.map((r) => r.map(csvCell).join(',')).join('\r\n')], {type:'text/csv;charset=utf-8'});
+      const url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url; a.download = `JOA-IT-26001-rankings-${mode}.csv`; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const fullCount = mode === 'masked' ? 0 : rows.filter((r) => resolveFullRoll(r)).length;
+      $('adminLog').textContent = `CSV exported: ${rows.length} of ${exportCache.rows.length} valid entries; ${fullCount} full roll numbers. Import the roll column as text in spreadsheets to preserve leading zeros.`;
+    }
+    $('csvBtn').addEventListener('click', exportCsv);
+
  async function exportPdf() {
-  if (!isAdmin()) return;
+  if (!isAdmin() || exportBusy) return;
+  const mode = $('rollExportMode').value;
+  const epoch = privateEpoch, uid = currentUser.uid;
   const w = window.open('', '_blank');
   if (!w) return toast('Allow pop-ups for this site, then try again.', 'error');
   w.document.write('<p style="font-family:sans-serif">Preparing PDF…</p>');
 
-  const btn = $('pdfBtn'), log = $('adminLog');
-  btn.disabled = true;
-  log.textContent = 'Fetching entries…';
+  const log = $('adminLog');
+  exportBusy = true; updateExportControls();
+  log.textContent = exportCache ? 'Using locally cached ranking rows…' : 'Fetching entries…';
   try {
     // 1. Fetch every valid entry
-    const rows = [];
+    const rows = exportCache ? exportCache.rows : [];
+    let baseId = exportCache?.baseId;
+    if (!exportCache) {
     let last = null;
     for (;;) {
       const cons = [orderBy('updatedAt'), limit(500)];
@@ -1144,7 +1306,7 @@ LONG LIVE VCHAND
       qs.docs.forEach((d) => {
         const x = d.data();
         if (typeof x.marks === 'number' && isFinite(x.marks) && x.marks >= 0 && x.marks <= MAX_MARKS &&
-            SHIFT_IDS.includes(x.shift) && CATEGORIES.includes(x.category) && typeof x.name === 'string') rows.push(x);
+            SHIFT_IDS.includes(x.shift) && CATEGORIES.includes(x.category) && typeof x.name === 'string') rows.push({ ...x, exportUid: d.id });
       });
       if (qs.size < 500) break;
       last = qs.docs[qs.docs.length - 1];
@@ -1166,7 +1328,8 @@ LONG LIVE VCHAND
     // 3. Base shift
     const pool = Object.entries(stats).filter(([, s]) => s.ok);
     if (!pool.length) throw new Error('Not enough data to normalize yet.');
-    const [baseId, base] = pool.reduce((a, b) => (b[1].mean > a[1].mean ? b : a));
+    const [selectedBaseId, base] = pool.reduce((a, b) => (b[1].mean > a[1].mean ? b : a));
+    baseId = selectedBaseId;
 
     // 4. Normalized score
     rows.forEach((r) => {
@@ -1195,11 +1358,19 @@ LONG LIVE VCHAND
       assignRank(rows.filter((r) => r.category === cat), 'raw', 'rankCat');
     });
 
+    if (!isAdmin() || uid !== currentUser.uid || epoch !== privateEpoch) throw new Error('Admin session changed.');
+    exportCache = { rows, baseId, index: buildExportIndex(rows) };
+    }
+    if (!isAdmin() || uid !== currentUser.uid || epoch !== privateEpoch) throw new Error('Admin session changed.');
+    renderBoard();
+    const outputRows = rowsForExport(rows, mode);
+    const fullCount = mode === 'masked' ? 0 : outputRows.filter((r) => resolveFullRoll(r)).length;
+    if (!outputRows.length) throw new Error('No entries match this export mode. Import an authorised roll mapping first.');
     // 7. Build table: General (UR) first, then EWS, OBC, SC, ST
     const CAT_LABEL = { General: 'General (UR)', EWS: 'EWS', OBC: 'OBC', SC: 'SC', ST: 'ST' };
     let body = '';
     CATEGORIES.forEach((cat) => {
-      const list = rows
+      const list = outputRows
         .filter((r) => r.category === cat)
         .sort((a, b) =>
           a.rankCat - b.rankCat ||          // raw-based category rank
@@ -1212,7 +1383,7 @@ LONG LIVE VCHAND
           <td>${r.rankRaw}</td>
           <td>${r.rankNorm}</td>
           <td>${escapeHtml(r.name)}</td>
-          <td>${escapeHtml(r.rollMasked || '')}</td>
+          <td>${escapeHtml(exportRoll(r, mode))}</td>
           <td>${escapeHtml(shiftLabel(r.shift))}</td>
           <td class="r">${fmt(r.raw)}</td>
           <td class="r">${fmt(r.norm)}${r.estimated ? '' : ' *'}</td>
@@ -1238,11 +1409,12 @@ LONG LIVE VCHAND
         .note { margin-top:12px; font-size:11px; color:#555; }
       </style></head><body>
       <h1>HPRCA JOA (IT) · Post Code 26001 · Raw and Normalized Marks</h1>
-      <p class="meta">Himachal Exams Hub · ${rows.length} entries · Generated ${today}</p>
+      <p class="meta">Himachal Exams Hub · ${outputRows.length} of ${rows.length} valid entries · Generated ${today}</p>
+      <p class="meta">${mode === 'masked' ? 'Masked roll numbers' : `Confidential admin export · ${fullCount} full roll numbers · ${outputRows.length - fullCount} masked or unavailable`}. Ranks calculated against all valid fetched entries.</p>
       <table>
         <thead><tr>
           <th>Category rank (raw)</th><th>Overall rank (raw)</th><th>Overall rank (normalized)</th>
-          <th>Candidate</th><th>Roll (masked)</th><th>Shift</th><th>Raw score</th><th>Normalized score</th>
+          <th>Candidate</th><th>${mode === 'masked' ? 'Roll (masked)' : mode === 'only' ? 'Full roll number' : 'Roll (full where available)'}</th><th>Shift</th><th>Raw score</th><th>Normalized score</th>
         </tr></thead>
         <tbody>${body}</tbody>
       </table>
@@ -1253,13 +1425,13 @@ LONG LIVE VCHAND
       <script>window.onload = () => setTimeout(() => window.print(), 300);<\/script>
       </body></html>`);
     w.document.close();
-    log.textContent = `PDF view ready with ${rows.length} entries. Choose "Save as PDF" in the print dialog.`;
+    log.textContent = `PDF ready: ${outputRows.length} of ${rows.length} valid entries; ${fullCount} full roll numbers. Choose "Save as PDF" in the print dialog.`;
   } catch (e) {
     console.error(e);
     w.close();
-    log.textContent = 'PDF export failed: ' + (e.message || 'unknown error');
+    if (isAdmin() && uid === currentUser.uid && epoch === privateEpoch) log.textContent = 'PDF export failed: ' + (e.message || 'unknown error');
   } finally {
-    btn.disabled = false;
+    exportBusy = false; updateExportControls();
   }
 }
     $('pdfBtn').addEventListener('click', exportPdf);
@@ -1294,6 +1466,9 @@ LONG LIVE VCHAND
 
     function renderAdmin() {
       $('adminPanel').classList.toggle('hidden', !isAdmin());
+      $('showFullRollWrap').classList.toggle('hidden', !isAdmin());
+      $('showFullRollWrap').classList.toggle('flex', isAdmin());
+      updateExportControls();
       if (isAdmin() && !$('adminLog').textContent) {
         $('adminLog').textContent = snap
           ? `Last published ${snap.n} entries.`
@@ -1518,7 +1693,7 @@ function renderShiftCards() {
               <span class="font-semibold text-white">${escapeHtml(name)}</span>
               ${isMe ? '<span class="chip ml-2 bg-brand-500/20 text-brand-400">You</span>' : ''}
               ${high ? '<span class="chip ml-2 bg-red-500/15 text-red-300" title="Far above this shift\'s usual scores">Unusually high</span>' : ''}
-              <span class="block text-xs text-slate-500">Roll ${escapeHtml(roll)}</span>
+              <span class="block text-xs text-slate-500">Roll ${escapeHtml(boardRoll(r))}</span>
 ${rank <= 3 && TOP_LABELS[rank] ? `
   <span class="mt-1.5 block rounded-md border border-saffron-500/30 bg-saffron-500/10 px-2.5 py-1.5 text-xs text-slate-200">
     <strong class="text-saffron-400">${TOP_LABELS[rank].tag}</strong> · ${TOP_LABELS[rank].line}
